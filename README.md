@@ -5,6 +5,7 @@
 
 ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages-F38020?logo=cloudflare&logoColor=white)
 ![Node](https://img.shields.io/badge/Node.js-%E2%89%A520-5FA04E?logo=nodedotjs&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 ## 为什么是 Pages 而不是独立 Worker
 
@@ -180,3 +181,7 @@ github-proxy/
 ## 测试
 
 `npm run check`。用例覆盖：路由优先级、静态资源转发、白名单与 `EXTRA_HOSTS`、API 命名空间、`Authorization`/`Range` 头、debug 模式、传输头剥离、CORS 预检、上游异常 502 兜底。
+
+## License
+
+[MIT](LICENSE) © 2026 Sharper

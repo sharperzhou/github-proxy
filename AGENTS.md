@@ -31,6 +31,7 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 | `package.json` | 零依赖；`lint` / `test` / `check` / `dev`；`type: module` |
 | `README.md` | 用户文档：用法、部署步骤、计费、扩展路线 |
 | `AGENTS.md` | 本文件 |
+| `LICENSE` | MIT 许可证（版权署名与 MergeInvoice-web 一致：`Copyright (c) 2026 zhouxc`） |
 
 ## 关键约束（Pages 高级模式平台规则，勿违反）
 
