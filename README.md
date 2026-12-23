@@ -12,7 +12,7 @@ DNS 污染只影响**入站解析**（浏览器 → `*.workers.dev`），服务�
 
 | 方案 | 对外入口 | 项目数 | 说明 |
 | --- | --- | --- | --- |
-| 独立 Worker | `*.workers.dev` ❌ 受污染 | 1 | 原始 work.js 形态 |
+| 独立 Worker | `*.workers.dev` ❌ 受污染 | 1 | 原始 worker.js 形态 |
 | Pages + Service Binding | `*.pages.dev` ✅ | 2 | MergeInvoice-web 采用：Pages Functions 内部转发给 Worker |
 | **Pages 高级模式（本项目）** | `*.pages.dev` ✅ | **1** | `_worker.js` 直接跑在 Pages 上，无需独立 Worker 与 Binding |
 
@@ -31,7 +31,7 @@ DNS 污染只影响**入站解析**（浏览器 → `*.workers.dev`），服务�
 | `/repos/owner/repo` | `https://api.github.com/repos/...` | 旧别名，保持兼容 |
 | `/raw.githubusercontent.com/owner/repo/main/README.md` | `https://raw.githubusercontent.com/...` | 白名单域名直连 |
 | `/owner/repo` | `https://github.com/owner/repo` | 其余路径兜底到 github.com |
-| 任意路径 + `?debug=1` | — | 只返回 `{target, status, ms, url}`，测连通性不下载内容 |
+| 任意路径 + `?debug=1` | — | **诊断模式**：一律返回 JSON（`route`/`target`/`status`/`ms`/`token`/`range`），不下载内容 |
 
 示例：
 
@@ -45,6 +45,53 @@ https://gh-proxy.pages.dev/?debug=1
 - 支持 `Range` 请求头透传，大文件可断点续传；
 - 所有响应带 `Access-Control-Allow-Origin: *`，浏览器可直接跨域调用；
 - 上游超时 30 秒自动断开，异常返回 `502 Upstream error: ...`。
+
+## 如何判断走了哪条路径（直连还是代理）
+
+两种方式任选其一：
+
+**方式一：响应头 `X-Proxy-Route`**（每个响应都带，请求不用改）
+
+浏览器 DevTools → Network → Response Headers，或命令行：
+
+```bash
+curl -sI "https://gh-proxy.pages.dev/torvalds/linux" | grep -i x-proxy-route
+```
+
+**方式二：`?debug=1` 诊断模式**（一律返回 JSON，不下载内容体）
+
+```bash
+curl "https://gh-proxy.pages.dev/api.github.com/rate_limit?debug=1"
+```
+
+```json
+{
+  "route": "whitelist",
+  "target": "https://api.github.com/rate_limit",
+  "status": 200,
+  "ms": 97,
+  "url": "https://api.github.com/rate_limit",
+  "token": false,
+  "range": null
+}
+```
+
+`route` 取值与含义：
+
+| route | 含义 | 直连 / 代理 |
+| --- | --- | --- |
+| `whitelist` | 路径首段命中白名单域名 | **直连**该域名 |
+| `full-chain` | `/https://...` 整链转发 | 代理（目标由请求指定） |
+| `full-chain-encoded` | `/https%3A%2F%2F...` 编码整链 | 代理（目标由请求指定） |
+| `api` | `/api/*` → api.github.com | 代理到 GitHub API |
+| `api-alias` | `/repos/*` → api.github.com | 代理到 GitHub API |
+| `github-fallback` | 其余路径兜底 | 代理到 github.com |
+| `asset` | 命中静态资源（robots.txt 等） | 不经代理 |
+| `root` | 根路径用法提示 | 不经代理 |
+
+其他诊断字段：`target`（实际上游地址）、`status` / `ms` / `url`（上游状态、耗时、跟随重定向后的最终 URL）、`token`（是否已附带 `GITHUB_TOKEN`，排查 API 速率限制先看它）、`range`（是否透传了断点续传头）。
+
+对比同一上游域名的两个分支即可直观看到差异：`/api.github.com/rate_limit` 走 `whitelist`（直连），`/api/rate_limit` 走 `api`（代理到同一域名），两者的 `ms` 可直接比较。
 
 ## 快速开始（本地）
 

@@ -58,12 +58,16 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 
 - **`/api/` 是唯一 API 命名空间**：不要把 `/search/`、`/users/`、`/login/` 等裸前缀映射到 api.github.com——github.com 存在同名页面路径，会被吃掉；新增 API 端点一律加 `/api/` 前缀。
 - 白名单是**路径首段精确匹配**，不支持通配（`*.github.io` 这类走整链格式或 `EXTRA_HOSTS`）。
+- **`resolveTarget` 返回 `{ route, target }` 对象**（不是字符串）：`route` 枚举 = `root` / `full-chain` / `full-chain-encoded` / `api` / `api-alias` / `whitelist` / `github-fallback`，静态资源分支为 `asset`。其中 `whitelist` 即「直连」，`github-fallback` 与整链类即「代理」。
+- **路由观测勿删**：每个响应都带 `X-Proxy-Route` 头，`?debug=1` 一律返回 JSON（`route` / `target` / `status` / `ms` / `url` / `token` / `range`，且不返回内容体）——这是区分直连与代理的手段；改动路由时必须同步更新该头、debug 字段与测试。
 - `?debug=1` 会连同查询串发给上游（既定行为，勿"顺手优化"掉）。
 - `Range` 头透传（断点续传）与 4 个传输头剥离（`content-encoding` / `content-length` / `transfer-encoding` / `connection`）勿删。
 
 ## 踩过的坑
 
 - **原版 work.js 白名单分支拼接错误**：`'https://' + host + pathname.slice(1)` 把域名拼了两次（`https://raw.githubusercontent.comraw.githubusercontent.com/...`），生成非法 URL 必然 502——即原版的白名单直连其实从未正常工作过（整链格式与 github.com 兜底不受影响）。正确写法是 `pathname.slice(1 + host.length)`（跳过首斜杠 + 域名全长），单测已覆盖，**勿回退**。
+- **静态资源响应头可能不可变**：给 asset 补 `X-Proxy-Route` 必须用 try/catch 包裹，失败就原样返回，绝不能因此让请求失败。
+- **强杀 `npm run dev` 会留下孤儿 workerd**：wrangler 会自动重启被杀的运行时（日志表现 "crash #1, being restarted"），须先按命令行匹配 `wrangler|pages dev` 杀掉 node 父进程，再清 workerd，否则端口一直被占。
 - **PowerShell 的 npm/npx**：必须 `npm.cmd` / `npx.cmd`，见「常用命令」。
 - **`AbortSignal.timeout(30000)` 不会拖住 `node --test` 退出**（定时器不持有事件循环，实测 0.1s 结束），测试里无需清理。
 - **测试禁止真实出网**：`worker.fetch` 裸调全局 `fetch`，用 `mockFetch` 替换 `globalThis.fetch` 并在 `afterEach` 还原；`env.ASSETS` 用假对象注入。

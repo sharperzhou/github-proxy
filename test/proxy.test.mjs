@@ -121,6 +121,7 @@ test('debug=1 只返回状态与耗时 JSON，且强制 GET', async () => {
   mockFetch(() => new Response('big-body'));
   const res = await worker.fetch(req('/https://github.com/a/b?debug=1'), makeEnv());
   const json = await res.json();
+  assert.equal(json.route, 'full-chain');
   assert.equal(json.target, 'https://github.com/a/b?debug=1');
   assert.equal(json.status, 200);
   assert.equal(typeof json.ms, 'number');
@@ -166,14 +167,92 @@ test('OPTIONS 预检返回 CORS 头', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('resolveTarget：根路径返回 null', () => {
-  assert.equal(resolveTarget(new URL('https://x.pages.dev/')), null);
+test('resolveTarget：根路径返回 root 分支且 target 为 null', () => {
+  const r = resolveTarget(new URL('https://x.pages.dev/'));
+  assert.equal(r.route, 'root');
+  assert.equal(r.target, null);
 });
 
 test('resolveTarget：白名单命中、API 命名空间与 github.com 兜底', () => {
-  assert.equal(resolveTarget(new URL('https://x.pages.dev/api.github.com/x')), 'https://api.github.com/x');
-  assert.equal(resolveTarget(new URL('https://x.pages.dev/api/graphql')), 'https://api.github.com/graphql');
-  assert.equal(resolveTarget(new URL('https://x.pages.dev/torvalds/linux')), 'https://github.com/torvalds/linux');
+  assert.deepEqual(resolveTarget(new URL('https://x.pages.dev/api.github.com/x')), {
+    route: 'whitelist',
+    target: 'https://api.github.com/x',
+  });
+  assert.deepEqual(resolveTarget(new URL('https://x.pages.dev/api/graphql')), {
+    route: 'api',
+    target: 'https://api.github.com/graphql',
+  });
+  assert.deepEqual(resolveTarget(new URL('https://x.pages.dev/torvalds/linux')), {
+    route: 'github-fallback',
+    target: 'https://github.com/torvalds/linux',
+  });
   // /api 前缀按边界匹配，/apiary 之类不应被吞进 API 命名空间
-  assert.equal(resolveTarget(new URL('https://x.pages.dev/apiary')), 'https://github.com/apiary');
+  assert.deepEqual(resolveTarget(new URL('https://x.pages.dev/apiary')), {
+    route: 'github-fallback',
+    target: 'https://github.com/apiary',
+  });
+});
+
+test('X-Proxy-Route 响应头标示路由分支（区分直连与代理）', async () => {
+  mockFetch(() => new Response('x'));
+
+  const fallback = await worker.fetch(req('/torvalds/linux'), makeEnv());
+  assert.equal(fallback.headers.get('x-proxy-route'), 'github-fallback');
+
+  const chain = await worker.fetch(req('/https://github.com/a/b'), makeEnv());
+  assert.equal(chain.headers.get('x-proxy-route'), 'full-chain');
+
+  const root = await worker.fetch(req('/'), makeEnv());
+  assert.equal(root.headers.get('x-proxy-route'), 'root');
+
+  const asset = await worker.fetch(
+    req('/robots.txt'),
+    makeEnv({ ASSETS: { fetch: async () => new Response('r', { status: 200 }) } })
+  );
+  assert.equal(asset.headers.get('x-proxy-route'), 'asset');
+
+  // 上游异常时也标示分支，便于判断是路由问题还是网络问题
+  mockFetch(() => {
+    throw new Error('down');
+  });
+  const err = await worker.fetch(req('/api/rate_limit'), makeEnv());
+  assert.equal(err.status, 502);
+  assert.equal(err.headers.get('x-proxy-route'), 'api');
+});
+
+test('debug=1 返回 JSON 且含 route 分支与诊断字段', async () => {
+  mockFetch(() => new Response('x'));
+  const res = await worker.fetch(req('/raw.githubusercontent.com/o/r/main/f.md?debug=1'), makeEnv());
+  const json = await res.json();
+  assert.equal(json.route, 'whitelist');
+  assert.equal(json.target, 'https://raw.githubusercontent.com/o/r/main/f.md?debug=1');
+  assert.equal(json.status, 200);
+  assert.equal(typeof json.ms, 'number');
+  assert.equal(json.token, false);
+  assert.equal(json.range, null);
+  assert.equal(res.headers.get('x-proxy-route'), 'whitelist');
+});
+
+test('debug=1 命中静态资源时返回 asset 分支 JSON', async () => {
+  const env = makeEnv({ ASSETS: { fetch: async () => new Response('robots', { status: 200 }) } });
+  const res = await worker.fetch(req('/robots.txt?debug=1'), env);
+  const json = await res.json();
+  assert.equal(json.route, 'asset');
+  assert.equal(json.status, 200);
+});
+
+test('debug=1 根路径返回 root 分支 JSON', async () => {
+  const res = await worker.fetch(req('/?debug=1'), makeEnv());
+  const json = await res.json();
+  assert.equal(json.route, 'root');
+  assert.match(json.hint, /GitHub Proxy OK/);
+});
+
+test('debug=1 且配置 GITHUB_TOKEN 时 token 字段为 true', async () => {
+  mockFetch(() => new Response('{}'));
+  const res = await worker.fetch(req('/api/rate_limit?debug=1'), makeEnv({ GITHUB_TOKEN: 'tk' }));
+  const json = await res.json();
+  assert.equal(json.route, 'api');
+  assert.equal(json.token, true);
+  assert.equal(calls[0].init.headers.get('authorization'), 'Bearer tk');
 });
