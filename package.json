@@ -1,0 +1,16 @@
+{
+  "name": "github-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Pages 高级模式 GitHub 代理：绕开 workers.dev DNS 污染，支持代码/Release 下载与 GitHub API 转发",
+  "scripts": {
+    "lint": "node --check public/_worker.js && node --check test/proxy.test.mjs",
+    "test": "node --test",
+    "check": "npm run lint && npm test",
+    "dev": "npx wrangler pages dev public"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
