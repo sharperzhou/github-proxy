@@ -8,7 +8,7 @@
     "lint": "node --check public/_worker.js && node --check test/proxy.test.mjs",
     "test": "node --test",
     "check": "npm run lint && npm test",
-    "dev": "npx wrangler pages dev public"
+    "dev": "npx wrangler pages dev public --port 8888"
   },
   "engines": {
     "node": ">=20"
