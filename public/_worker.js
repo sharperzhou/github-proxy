@@ -11,12 +11,19 @@
 //   /api/repos/owner/repo/releases/latest                      GitHub API（/api/* → api.github.com）
 //   /repos/owner/repo                                          旧版 API 别名（保持兼容）
 //   /raw.githubusercontent.com/owner/repo/main/README.md       白名单域名直连
-//   /owner/repo                                                其余路径兜底到 github.com
+//   /owner/repo                                                其余路径兜底到 github.com（HTML 自动重写）
 //   任意路径 + ?debug=1                                        诊断模式：一律返回 JSON
+//
+// HTML 浏览支持（解决「页面内部跳转不了 / JS 不生效」）：
+//   上游返回 text/html 且目标为 GitHub 域名时，读全文把 GitHub 系绝对/协议相对链接
+//   改写为本代理的根相对路径（规则与 resolveTarget 互为逆运算，改写后必能被路由接住），
+//   同时剥离 Content-Security-Policy 响应头与内联 CSP meta——GitHub 的 CSP 是
+//   default-src 'none' 且 script-src 不含 'self'，不剥离则改写到本源的脚本/样式会被浏览器直接拦截。
 //
 // 路由可观测性（用于区分「直连」与「代理」）：
 //   1. 每个响应都带 X-Proxy-Route 头，值为路由分支名（见 resolveTarget 的 route 枚举）；
-//   2. ?debug=1 时返回 JSON，额外含 target/status/ms/url/token/range 等诊断字段。
+//   2. HTML 重写过的响应额外带 X-Proxy-Rewrite: html；
+//   3. ?debug=1 时返回 JSON，额外含 target/status/ms/url/token/range/rewrite 等诊断字段。
 //
 // 可用环境变量（Pages 项目 → Settings → Variables and Secrets）：
 //   GITHUB_TOKEN  可选，提升 GitHub API 速率限制（建议设为 Secret）
@@ -26,8 +33,10 @@ const TIMEOUT = 30; // 上游请求超时（秒）
 const API_ORIGIN = 'https://api.github.com';
 const API_PREFIX = '/api'; // API 专用命名空间，避免与 github.com 同名页面路径冲突
 const ROUTE_HEADER = 'X-Proxy-Route'; // 路由分支响应头，供 DevTools / curl 直接观测
+const REWRITE_HEADER = 'X-Proxy-Rewrite'; // HTML 重写标示头（值 html 表示已改写链接并剥离 CSP）
 
 // 白名单域名：请求路径首段精确命中即用该域名直连（不支持通配，整链格式可代理任意域名）
+// 同一份名单也驱动 HTML 链接重写（见 rewriteUrls），两个方向共用、互为逆运算。
 const DEFAULT_HOSTS = [
   'github.com',
   'api.github.com',
@@ -40,7 +49,20 @@ const DEFAULT_HOSTS = [
   'github.githubassets.com',
   'opengraph.githubassets.com',
   'camo.githubusercontent.com',
+  // 以下为 GitHub 页面 HTML 里高频引用的图片/资源域名（CSP img-src 清单），漏了会导致图片裂图
+  'user-images.githubusercontent.com',
+  'private-user-images.githubusercontent.com',
+  'secured-user-images.githubusercontent.com',
+  'private-avatars.githubusercontent.com',
+  'repository-images.githubusercontent.com',
+  'marketplace-screenshots.githubusercontent.com',
+  'media.githubusercontent.com',
+  'identicons.github.com',
 ];
+
+// URL 改写前缀映射：github.com 的链接落到根路径，api.github.com 走 /api 命名空间；
+// 未列出的域名统一写成「域名作路径首段」，正好命中 resolveTarget 的 whitelist 直连分支。
+const HOST_PREFIX = { 'github.com': '', 'api.github.com': '/api' };
 
 /**
  * 解析路由分支与上游目标地址（纯函数、不出网，便于 Node 单测直接断言）。
@@ -85,6 +107,71 @@ export function resolveTarget(url, extraHosts = []) {
     return { route: 'whitelist', target: 'https://' + host + pathname.slice(1 + host.length) + url.search };
   }
   return { route: 'github-fallback', target: 'https://github.com' + pathname + url.search };
+}
+
+/**
+ * 把文本中的 GitHub 系绝对/协议相对链接改写为本代理的根相对路径（纯函数，不出网，便于单测）。
+ *
+ * 改写规则与 resolveTarget 互为逆运算，保证改写后的 URL 一定被现有路由接住：
+ *   https://github.com/a/b              → /a/b                        （github-fallback）
+ *   https://api.github.com/x            → /api/x                      （api）
+ *   https://github.githubassets.com/x   → /github.githubassets.com/x  （whitelist 直连）
+ *   //gist.github.com/x                 → /gist.github.com/x          （whitelist 直连）
+ *
+ * 输出根相对路径而非绝对 URL：不把源写死，换域名、自定义域名、本地调试都不受影响
+ * （对比 likunqi/github-proxy 的 rewriteGitHubLinks 直接拼 origin 的做法）。
+ *
+ * @param {string} text 任意文本（HTML 正文、Link 响应头等）
+ * @param {string[]} hosts 参与改写的域名列表（默认白名单，调用方并入 EXTRA_HOSTS）
+ * @returns {string}
+ */
+export function rewriteUrls(text, hosts = DEFAULT_HOSTS) {
+  let out = text;
+  // 长域名优先匹配，避免短域名模式先吃掉长域名的一部分
+  const list = [...new Set(hosts)].sort((a, b) => b.length - a.length);
+  for (const host of list) {
+    const prefix = Object.prototype.hasOwnProperty.call(HOST_PREFIX, host) ? HOST_PREFIX[host] : '/' + host;
+    // 同时匹配 https://host、http://host、//host 三种前缀；
+    // 后视边界防止误伤 github.com.cnpmjs.org 这类相似域名（'.' 不在边界字符集内）
+    const re = new RegExp(`(?:https?:)?//${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[/?#)\\s"'<]|$)`, 'gi');
+    out = out.replace(re, (match, offset, str) => {
+      const next = str[offset + match.length];
+      // 带路径时只替换域名前缀（路径自带的斜杠保留）；
+      // 裸域名补一个根斜杠，避免 href="" 指回当前页
+      return next === '/' ? prefix : prefix || '/';
+    });
+  }
+  return out;
+}
+
+/**
+ * HTML 页面重写：改写 GitHub 系链接/资源地址，并删除内联 CSP meta 标签。
+ *
+ * 必须删 CSP：GitHub 下发 default-src 'none'，且 script-src / style-src / font-src
+ * 均不含 'self'——资源被改写到本代理源后会被浏览器按 CSP 直接拦截，表现为「JS 不生效、样式丢失」。
+ *
+ * @param {string} html 上游 HTML 文本
+ * @param {string[]} hosts 参与改写的域名列表
+ * @returns {string}
+ */
+export function rewriteHtml(html, hosts = DEFAULT_HOSTS) {
+  const out = rewriteUrls(html, hosts);
+  // 属性顺序不固定（content 可能在 http-equiv 前），故用宽松匹配；i 标签忽略大小写
+  return out.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, '');
+}
+
+/**
+ * 判断上游目标是否 GitHub 自有域名：只有 GitHub 页面才做 HTML 重写，
+ * 整链代理的第三方站点 HTML 一律原样透传，避免误改别人页面里的链接。
+ *
+ * @param {string} hostname 上游 URL 的 hostname
+ * @returns {boolean}
+ */
+function isGitHubHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return ['github.com', 'github.io', 'githubusercontent.com', 'githubassets.com'].some(
+    (d) => h === d || h.endsWith('.' + d)
+  );
 }
 
 export default {
@@ -142,16 +229,38 @@ export default {
     // 透传 Range，支持大文件断点续传（Release 附件常见）
     const range = request.headers.get('Range');
     if (range) headers.set('Range', range);
+    // 表单提交等带体请求：透传请求体与 Content-Type（此前不透传体，POST 必然失败）
+    // debug 强制改用 GET，不能再带请求体
+    const hasBody = !debug && request.method !== 'GET' && request.method !== 'HEAD' && Boolean(request.body);
+    if (hasBody) {
+      const ct = request.headers.get('Content-Type');
+      if (ct) headers.set('Content-Type', ct);
+    }
 
     try {
       const t0 = Date.now();
-      const res = await fetch(target, {
+      const init = {
         method: debug ? 'GET' : request.method,
         headers,
         redirect: 'follow',
         signal: AbortSignal.timeout(TIMEOUT * 1000), // 超时自动断开，避免卡死
-      });
+      };
+      if (hasBody) {
+        init.body = request.body;
+        init.duplex = 'half'; // 流式请求体需声明半双工；运行时忽略不认识的选项
+      }
+      const res = await fetch(target, init);
       const ms = Date.now() - t0;
+
+      // HTML 重写判定：仅 GitHub 域名的 HTML 文档需要改写
+      //（HEAD / 204 / 304 无内容体，重建 Response 会因空体状态码报错；
+      //  debug 分支在读内容体之前就返回，rewrite 字段仅用于预判「正常请求会不会重写」）
+      const ctype = (res.headers.get('content-type') || '').toLowerCase();
+      const rewrite =
+        Boolean(res.body) &&
+        request.method !== 'HEAD' &&
+        ctype.includes('text/html') &&
+        isGitHubHost(new URL(target).hostname);
 
       if (debug) {
         // 诊断模式：只返回路由与状态，不返回内容体（测连通性用）
@@ -164,8 +273,12 @@ export default {
           url: res.url,
           token: Boolean(token), // 是否已附带 GITHUB_TOKEN（排查 API 速率限制用）
           range: range || null, // 是否透传了断点续传头
+          rewrite, // 是否会做 HTML 链接重写（按上游 content-type 与目标域名判定）
         });
       }
+
+      const rewriteHosts = [...DEFAULT_HOSTS, ...extraHosts]; // 与路由白名单同源，改写结果必能被路由接住
+      const body = rewrite ? rewriteHtml(await res.text(), rewriteHosts) : res.body;
 
       const out = new Headers();
       for (const [k, v] of res.headers) {
@@ -174,14 +287,26 @@ export default {
         if (['content-encoding', 'content-length', 'transfer-encoding', 'connection'].includes(key)) {
           continue;
         }
+        if (rewrite) {
+          // 重写后：CSP 会拦截改写到本源的资源，etag 也随内容变化而失效，一并剥离
+          if (['content-security-policy', 'content-security-policy-report-only', 'etag'].includes(key)) {
+            continue;
+          }
+          // Link 预载头里同样可能是绝对 URL，按同一规则改写
+          if (key === 'link') {
+            out.set(k, rewriteUrls(v, rewriteHosts));
+            continue;
+          }
+        }
         out.set(k, v);
       }
       out.set(ROUTE_HEADER, route); // 标示走了哪条分支
+      if (rewrite) out.set(REWRITE_HEADER, 'html'); // 标示做过 HTML 链接/资源重写
       for (const [k, v] of Object.entries(cors())) {
         out.set(k, v);
       }
 
-      return new Response(res.body, { status: res.status, headers: out });
+      return new Response(body, { status: res.status, headers: out });
     } catch (e) {
       return new Response('Upstream error: ' + (e && e.message ? e.message : e), {
         status: 502,

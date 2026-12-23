@@ -1,9 +1,9 @@
-// 单元测试：路由解析、静态资源转发、鉴权/Range 头、debug 模式、CORS 与错误兜底。
+// 单元测试：路由解析、HTML 链接重写、静态资源转发、鉴权/Range 头、debug 模式、CORS 与错误兜底。
 // 全部 mock 全局 fetch 与 env.ASSETS，不产生任何出站网络请求。
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 
-import worker, { resolveTarget } from '../public/_worker.js';
+import worker, { resolveTarget, rewriteHtml, rewriteUrls } from '../public/_worker.js';
 
 const realFetch = globalThis.fetch;
 let calls = [];
@@ -255,4 +255,114 @@ test('debug=1 且配置 GITHUB_TOKEN 时 token 字段为 true', async () => {
   assert.equal(json.route, 'api');
   assert.equal(json.token, true);
   assert.equal(calls[0].init.headers.get('authorization'), 'Bearer tk');
+});
+
+// ——— HTML 链接/资源重写 ———
+
+test('rewriteUrls：绝对与协议相对链接改写为代理根相对路径', () => {
+  const html =
+    '<a href="https://github.com/a/b">repo</a>' +
+    '<script src="https://github.githubassets.com/assets/app.js"></script>' +
+    '<img srcset="//avatars.githubusercontent.com/u/1 1x, https://avatars.githubusercontent.com/u/2 2x">' +
+    '<a href="https://api.github.com/repos/a/b">api</a>' +
+    '<a href="//gist.github.com/x">gist</a>' +
+    '<a href="http://raw.githubusercontent.com/o/r/main/f.md">raw</a>';
+  const out = rewriteUrls(html);
+  // github.com 落到根路径，其余域名作路径首段（与 resolveTarget 的路由对偶）
+  assert.match(out, /href="\/a\/b"/);
+  assert.match(out, /src="\/github\.githubassets\.com\/assets\/app\.js"/);
+  assert.match(out, /srcset="\/avatars\.githubusercontent\.com\/u\/1 1x/);
+  assert.match(out, /, \/avatars\.githubusercontent\.com\/u\/2 2x/); // srcset 里的每个 URL 都应被改写
+  assert.match(out, /href="\/api\/repos\/a\/b"/);
+  assert.match(out, /href="\/gist\.github\.com\/x"/);
+  assert.match(out, /href="\/raw\.githubusercontent\.com\/o\/r\/main\/f\.md"/);
+  // 改写结果不含写死的源，也不残留 github 绝对地址
+  assert.doesNotMatch(out, /gh-proxy\.pages\.dev/);
+  assert.doesNotMatch(out, /https:\/\/github\.com|https:\/\/api\.github\.com|\/\/github\.githubassets\.com/);
+});
+
+test('rewriteUrls：裸域名补根路径，相似域名与第三方域名不误伤', () => {
+  const out = rewriteUrls(
+    '<a href="https://github.com">home</a>' +
+      '<a href="https://github.com.cnpmjs.org/x">mirror</a>' +
+      '<a href="https://example.com/x">other</a>'
+  );
+  assert.match(out, /href="\/"/); // 裸域名不能变成 href=""（会指回当前页）
+  assert.match(out, /href="https:\/\/github\.com\.cnpmjs\.org\/x"/); // 相似域名不动
+  assert.match(out, /href="https:\/\/example\.com\/x"/); // 不在名单内的域名不动
+});
+
+test('rewriteHtml：删除内联 CSP meta 标签且属性顺序无关', () => {
+  const a = rewriteHtml('<head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'"></head>');
+  const b = rewriteHtml('<head><meta content="default-src \'none\'" http-equiv="content-security-policy" /></head>');
+  assert.doesNotMatch(a, /content-security-policy/i);
+  assert.doesNotMatch(b, /content-security-policy/i);
+  // 非 CSP 的 meta 保留
+  assert.match(rewriteHtml('<meta charset="utf-8">'), /charset="utf-8"/);
+});
+
+test('HTML 响应重写绝对链接并剥离 CSP/etag，带 X-Proxy-Rewrite 标示', async () => {
+  mockFetch(
+    () =>
+      new Response('<html><a href="https://github.com/a/b">x</a><script src="https://github.githubassets.com/i.js"></script></html>', {
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy': "default-src 'none'; script-src github.githubassets.com",
+          etag: 'W/"abc"',
+          'x-github': 'yes',
+        },
+      })
+  );
+  const res = await worker.fetch(req('/torvalds/linux'), makeEnv());
+  const body = await res.text();
+  assert.match(body, /href="\/a\/b"/);
+  assert.match(body, /src="\/github\.githubassets\.com\/i\.js"/);
+  // CSP 与 etag 剥离，业务头与路由头保留
+  assert.equal(res.headers.get('content-security-policy'), null);
+  assert.equal(res.headers.get('etag'), null);
+  assert.equal(res.headers.get('x-github'), 'yes');
+  assert.equal(res.headers.get('x-proxy-route'), 'github-fallback');
+  assert.equal(res.headers.get('x-proxy-rewrite'), 'html');
+});
+
+test('非 HTML 响应不重写', async () => {
+  mockFetch(() => new Response('{"url":"https://github.com/a"}', { headers: { 'content-type': 'application/json' } }));
+  const res = await worker.fetch(req('/api/rate_limit'), makeEnv());
+  assert.equal(res.headers.get('x-proxy-rewrite'), null);
+  assert.match(await res.text(), /https:\/\/github\.com\/a/); // JSON 原样透传
+});
+
+test('整链代理第三方站点的 HTML 不重写', async () => {
+  mockFetch(() => new Response('<a href="https://github.com/a">x</a>', { headers: { 'content-type': 'text/html' } }));
+  const res = await worker.fetch(req('/https://example.com/page'), makeEnv());
+  assert.equal(res.headers.get('x-proxy-rewrite'), null);
+  assert.match(await res.text(), /https:\/\/github\.com\/a/);
+});
+
+test('HEAD 请求无内容体时不重写', async () => {
+  mockFetch(() => new Response(null, { headers: { 'content-type': 'text/html' } }));
+  const res = await worker.fetch(req('/torvalds/linux', { method: 'HEAD' }), makeEnv());
+  assert.equal(res.headers.get('x-proxy-rewrite'), null);
+  assert.equal(res.headers.get('x-proxy-route'), 'github-fallback');
+});
+
+test('debug=1 返回 rewrite 字段标示是否会重写 HTML', async () => {
+  mockFetch(() => new Response('x', { headers: { 'content-type': 'text/html' } }));
+  const res = await worker.fetch(req('/torvalds/linux?debug=1'), makeEnv());
+  const json = await res.json();
+  assert.equal(json.rewrite, true);
+});
+
+test('POST 请求体与 Content-Type 透传（表单提交可用）', async () => {
+  mockFetch(() => new Response('ok'));
+  await worker.fetch(
+    req('/search', {
+      method: 'POST',
+      body: 'q=proxy',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    }),
+    makeEnv()
+  );
+  assert.ok(calls[0].init.body); // 请求体已透传
+  assert.equal(calls[0].init.headers.get('content-type'), 'application/x-www-form-urlencoded');
 });

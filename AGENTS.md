@@ -6,7 +6,7 @@ github-proxy：Cloudflare Pages 高级模式的 GitHub 代理。解决 `*.worker
 
 全部代理逻辑在 `public/_worker.js` 单文件内；push 到 GitHub 由 Cloudflare Pages 自动构建部署（构建命令 `npm run check`、输出 `public`）。零依赖、无构建步骤、免费版可用；**不需要**独立 Worker、Service Binding、`wrangler.toml`、付费计划。
 
-能力：GitHub 代码与 Release 附件下载（白名单直连 / 整链代理）、GitHub API（`/api/*` → api.github.com，含 GraphQL）、任意域名转发、`Range` 断点续传、`?debug=1` 连通性测试。
+能力：GitHub 代码与 Release 附件下载（白名单直连 / 整链代理）、GitHub API（`/api/*` → api.github.com，含 GraphQL）、GitHub 网页浏览（HTML 内部链接/资源重写 + CSP 剥离）、任意域名转发、`Range` 断点续传、`?debug=1` 连通性测试。
 
 ## 常用命令（win32 / PowerShell，npm/npx 必须用 `npm.cmd` / `npx.cmd`）
 
@@ -17,7 +17,7 @@ npm.cmd run check      # 一键校验 = lint + test；Cloudflare Pages 的构建
 npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http://127.0.0.1:8888
 ```
 
-**改动后的必跑验证**：`npm.cmd run check`。若改动了路由或静态资源分支，再 `npm.cmd run dev` 手测三件套：`/` 返回用法提示、`/robots.txt` 返回静态资源、`/torvalds/linux?debug=1` 返回 JSON。
+**改动后的必跑验证**：`npm.cmd run check`。若改动了路由、静态资源分支或 HTML 重写，再 `npm.cmd run dev` 手测四件套：`/` 返回用法提示、`/robots.txt` 返回静态资源、`/torvalds/linux?debug=1` 返回 JSON、`/torvalds/linux` 返回 HTML 且带 `X-Proxy-Rewrite: html`（资源引用已改写成 `/github.githubassets.com/...`）。
 
 > PowerShell 执行策略禁止 `npm.ps1` / `npx.ps1`（报"未数字签名"），必须带 `.cmd` 后缀；npm scripts 内部由 cmd.exe 执行，脚本里写 `npx` 与 `&&` 不受影响。
 
@@ -25,9 +25,9 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 
 | 文件 | 职责 |
 | --- | --- |
-| `public/_worker.js` | 高级模式入口（源码即产物）：CORS 预检 → 静态资源分支 → `resolveTarget` 路由解析 → 上游 fetch → 响应头处理；导出 `default.fetch` 与纯函数 `resolveTarget` |
+| `public/_worker.js` | 高级模式入口（源码即产物）：CORS 预检 → 静态资源分支 → `resolveTarget` 路由解析 → 上游 fetch → HTML 重写与响应头处理；导出 `default.fetch` 与纯函数 `resolveTarget` / `rewriteUrls` / `rewriteHtml` |
 | `public/robots.txt` | 静态资源占位：防空目录部署失败，兼作静态资源分支的验证对象 |
-| `test/proxy.test.mjs` | 单测：mock `globalThis.fetch` 与 `env.ASSETS`，覆盖路由、头部、错误兜底等场景 |
+| `test/proxy.test.mjs` | 单测：mock `globalThis.fetch` 与 `env.ASSETS`，覆盖路由、HTML 重写、头部、错误兜底等场景 |
 | `package.json` | 零依赖；`lint` / `test` / `check` / `dev`；`type: module` |
 | `README.md` | 用户文档：用法、部署步骤、计费、扩展路线 |
 | `AGENTS.md` | 本文件 |
@@ -60,9 +60,13 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 - **`/api/` 是唯一 API 命名空间**：不要把 `/search/`、`/users/`、`/login/` 等裸前缀映射到 api.github.com——github.com 存在同名页面路径，会被吃掉；新增 API 端点一律加 `/api/` 前缀。
 - 白名单是**路径首段精确匹配**，不支持通配（`*.github.io` 这类走整链格式或 `EXTRA_HOSTS`）。
 - **`resolveTarget` 返回 `{ route, target }` 对象**（不是字符串）：`route` 枚举 = `root` / `full-chain` / `full-chain-encoded` / `api` / `api-alias` / `whitelist` / `github-fallback`，静态资源分支为 `asset`。其中 `whitelist` 即「直连」，`github-fallback` 与整链类即「代理」。
-- **路由观测勿删**：每个响应都带 `X-Proxy-Route` 头，`?debug=1` 一律返回 JSON（`route` / `target` / `status` / `ms` / `url` / `token` / `range`，且不返回内容体）——这是区分直连与代理的手段；改动路由时必须同步更新该头、debug 字段与测试。
+- **路由观测勿删**：每个响应都带 `X-Proxy-Route` 头，`?debug=1` 一律返回 JSON（`route` / `target` / `status` / `ms` / `url` / `token` / `range` / `rewrite`，且不返回内容体）——这是区分直连与代理的手段；改动路由时必须同步更新该头、debug 字段与测试。
 - `?debug=1` 会连同查询串发给上游（既定行为，勿"顺手优化"掉）。
 - `Range` 头透传（断点续传）与 4 个传输头剥离（`content-encoding` / `content-length` / `transfer-encoding` / `connection`）勿删。
+- **HTML 重写是响应层处理，不改路由**：上游 `content-type` 含 `text/html` 且目标是 GitHub 域名（`isGitHubHost`）时，读全文经 `rewriteHtml` 改写后重建 Response——`route` 保持原值，额外带 `X-Proxy-Rewrite: html`；非 HTML、HEAD、无内容体（204/304）与第三方站点（整链代理）一律原样透传。改动时必须同步：重写规则、CSP 剥离、该头、debug 的 `rewrite` 字段与测试。
+- **重写规则与 `resolveTarget` 必须互为逆运算**：`rewriteUrls` 复用同一份 `DEFAULT_HOSTS ∪ EXTRA_HOSTS`（`github.com` → 根路径、`api.github.com` → `/api`、其余域名作路径首段），保证改写结果必被现有路由接住；新增白名单域名两处自动同时生效，**不要**在 `rewriteUrls` 里另搞一套域名表。
+- **重写输出根相对路径，不拼源**：`href="/a/b"` 而非 `href="https://<pages.dev>/a/b"`，换域名、自定义域名、本地调试均不受影响。
+- **表单提交透传请求体**：非 GET/HEAD 且带体时透传 `request.body`（`duplex: 'half'`）与原 `Content-Type`；`debug` 强制 GET 故不带体。Cookie 刻意不转发（不支持登录，见 README 安全说明）。
 
 ## 踩过的坑
 
@@ -72,6 +76,9 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 - **PowerShell 的 npm/npx**：必须 `npm.cmd` / `npx.cmd`，见「常用命令」。
 - **`AbortSignal.timeout(30000)` 不会拖住 `node --test` 退出**（定时器不持有事件循环，实测 0.1s 结束），测试里无需清理。
 - **测试禁止真实出网**：`worker.fetch` 裸调全局 `fetch`，用 `mockFetch` 替换 `globalThis.fetch` 并在 `afterEach` 还原；`env.ASSETS` 用假对象注入。
+- **GitHub 的 CSP 是 HTML 重写的最大陷阱**（实测 github.com 响应头）：`default-src 'none'`，且 `script-src` / `style-src` / `font-src` 都**不含 `'self'`**——把资源 URL 改写到本 `*.pages.dev` 源后，浏览器会按 CSP 直接拦截脚本与样式，表现为「JS 不生效、样式丢失」。因此重写 HTML 时必须同时剥离 `content-security-policy(-report-only)` 响应头、删除内联 `<meta http-equiv="content-security-policy">`，并让已失效的 `etag` 一并丢弃。参考项目 likunqi/github-proxy 只做正则替换、不处理 CSP，勿照抄其缺失部分。
+- **协议前缀正则必须写 `(?:https?:)?//`**：只写 `(?:https:)?//` 时 `http://raw.githubusercontent.com/...` 会残留 `http:/`（少了斜杠），单测已覆盖；后视边界 `(?=[/?#)\s"'<]|$)` 防止误伤 `github.com.cnpmjs.org` 这类相似域名。
+- **workerd 实测接受流式请求体**：`duplex: 'half'` + `request.body` 在 `wrangler pages dev` 下正常（POST 上游返回 405 而非 502），该写法可用；`duplex` 只在真正带体时才放进 init。
 - 本地 `npm run dev` 首次运行需联网下载 wrangler（已缓存于 npx 缓存）。
 
 ## 代码风格与编码

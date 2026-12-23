@@ -1,7 +1,7 @@
 # github-proxy · GitHub 代理（Cloudflare Pages）
 
 > 绕开 `*.workers.dev` 被 DNS 污染的问题：代理入口跑在 `*.pages.dev` 上，push 到 GitHub 由 Cloudflare Pages 自动构建部署。
-> 单文件、零依赖，免费版即可运行；覆盖 GitHub 代码与 Release 附件下载、GitHub API 转发，并支持任意域名整链代理。
+> 单文件、零依赖，免费版即可运行；覆盖 GitHub 代码与 Release 附件下载、GitHub API 转发、GitHub 网页浏览（页面内跳转与资源加载），并支持任意域名整链代理。
 
 ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages-F38020?logo=cloudflare&logoColor=white)
 ![Node](https://img.shields.io/badge/Node.js-%E2%89%A520-5FA04E?logo=nodedotjs&logoColor=white)
@@ -31,8 +31,8 @@ DNS 污染只影响**入站解析**（浏览器 → `*.workers.dev`），服务�
 | `/api/repos/owner/repo/releases/latest` | `https://api.github.com/repos/...` | **GitHub API** 命名空间 |
 | `/repos/owner/repo` | `https://api.github.com/repos/...` | 旧别名，保持兼容 |
 | `/raw.githubusercontent.com/owner/repo/main/README.md` | `https://raw.githubusercontent.com/...` | 白名单域名直连 |
-| `/owner/repo` | `https://github.com/owner/repo` | 其余路径兜底到 github.com |
-| 任意路径 + `?debug=1` | — | **诊断模式**：一律返回 JSON（`route`/`target`/`status`/`ms`/`token`/`range`），不下载内容 |
+| `/owner/repo` | `https://github.com/owner/repo` | 其余路径兜底到 github.com（HTML 页面自动重写链接/资源，见「网页浏览」） |
+| 任意路径 + `?debug=1` | — | **诊断模式**：一律返回 JSON（`route`/`target`/`status`/`ms`/`token`/`range`/`rewrite`），不下载内容 |
 
 示例：
 
@@ -44,8 +44,21 @@ https://gh-proxy.pages.dev/?debug=1
 ```
 
 - 支持 `Range` 请求头透传，大文件可断点续传；
+- 支持表单提交：POST 请求体与 `Content-Type` 透传（不转发 Cookie，即不支持登录）；
 - 所有响应带 `Access-Control-Allow-Origin: *`，浏览器可直接跨域调用；
 - 上游超时 30 秒自动断开，异常返回 `502 Upstream error: ...`。
+
+## 网页浏览（页面内跳转与资源加载）
+
+直接把 GitHub 页面 URL 丢给代理时，页面里的**绝对链接**（`https://github.com/...`、`https://github.githubassets.com/...`）会被浏览器解析回原域名——在被 DNS 污染的网络里点不动、JS/CSS 也加载不出来。本代理对 GitHub 的 HTML 响应做了一层重写：
+
+1. **链接/资源改写**：`https://github.com/a/b` → `/a/b`、`https://api.github.com/x` → `/api/x`、其余 GitHub 域名（`github.githubassets.com`、`avatars`、`raw` 等）→ `/<域名>/<路径>`，正好落回上表的路由规则（github.com 兜底 / API 命名空间 / 白名单直连），**重写与路由互为逆运算**；`http://`、协议相对 `//` 前缀、`srcset`/表单 `action`/内联样式一并覆盖。输出为根相对路径，不写死源域名。
+2. **剥离 CSP**：GitHub 下发 `default-src 'none'` 且 `script-src` 不含 `'self'`，改写到本源的脚本/样式会被浏览器按 CSP 直接拦掉（「JS 不生效」的根因）——重写时同步删除 `Content-Security-Policy` 响应头与内联 CSP `<meta>`，并丢弃失效的 `etag`。
+3. **可观测**：重写过的响应带 `X-Proxy-Rewrite: html`；`?debug=1` 的 JSON 含 `rewrite` 字段预判是否会重写。
+
+只对 GitHub 自有域名的 HTML 生效：非 HTML（API JSON、附件）、`HEAD`、第三方站点（整链代理）一律原样透传。图片等资源经白名单域名直连，`curl -I "https://gh-proxy.pages.dev/github.githubassets.com/assets/<文件>.js"` 应返回 200。
+
+已知边界：页面内 **JS 运行时动态构造**的绝对 URL（`fetch`/跳转）不会被静态重写覆盖——GitHub 前端大多用相对路径，实测页面可正常浏览；不转发 Cookie，因此不支持登录；GitHub 注册的 Service Worker 未做特殊处理。
 
 ## 如何判断走了哪条路径（直连还是代理）
 
@@ -73,7 +86,8 @@ curl "https://gh-proxy.pages.dev/api.github.com/rate_limit?debug=1"
   "ms": 97,
   "url": "https://api.github.com/rate_limit",
   "token": false,
-  "range": null
+  "range": null,
+  "rewrite": false
 }
 ```
 
@@ -90,7 +104,7 @@ curl "https://gh-proxy.pages.dev/api.github.com/rate_limit?debug=1"
 | `asset` | 命中静态资源（robots.txt 等） | 不经代理 |
 | `root` | 根路径用法提示 | 不经代理 |
 
-其他诊断字段：`target`（实际上游地址）、`status` / `ms` / `url`（上游状态、耗时、跟随重定向后的最终 URL）、`token`（是否已附带 `GITHUB_TOKEN`，排查 API 速率限制先看它）、`range`（是否透传了断点续传头）。
+其他诊断字段：`target`（实际上游地址）、`status` / `ms` / `url`（上游状态、耗时、跟随重定向后的最终 URL）、`token`（是否已附带 `GITHUB_TOKEN`，排查 API 速率限制先看它）、`range`（是否透传了断点续传头）、`rewrite`（该上游响应是否会被重写为 HTML，判定依据是 `content-type` 与目标域名）。
 
 对比同一上游域名的两个分支即可直观看到差异：`/api.github.com/rate_limit` 走 `whitelist`（直连），`/api/rate_limit` 走 `api`（代理到同一域名），两者的 `ms` 可直接比较。
 
@@ -104,7 +118,7 @@ npm run dev     # 本地预览 Pages 高级模式：http://127.0.0.1:8888
 Windows PowerShell 下须用 `npm.cmd run check` / `npm.cmd run dev`（执行策略禁止 `npm.ps1`）。
 `npm run dev` 首次运行需联网下载 wrangler。
 
-本地验证三件套：访问 `/` 应返回用法提示、`/robots.txt` 应返回静态资源、`/torvalds/linux?debug=1` 应返回 JSON 且 `status: 200`。
+本地验证四件套：访问 `/` 应返回用法提示、`/robots.txt` 应返回静态资源、`/torvalds/linux?debug=1` 应返回 JSON 且 `status: 200`、`/torvalds/linux` 应返回 HTML 且响应头带 `X-Proxy-Rewrite: html`。
 
 ## 部署（GitHub → Cloudflare 自动构建）
 
@@ -168,7 +182,7 @@ github-proxy/
 
 1. **GitHub API**：`/api/*` 已天然映射 `https://api.github.com/*`，覆盖 REST（`/api/repos/...`、`/api/search/repositories`）与 GraphQL（`POST /api/graphql`）；配置 `GITHUB_TOKEN` 后 5,000 次/时。**注意**：不要把 `/search/`、`/users/` 这类裸前缀映射到 API——github.com 存在同名页面路径，一律走 `/api/` 前缀。
 2. **代码与 Release 下载**：白名单已含 `raw` / `codeload` / `release-assets` / `objects` / `gist` 等域名；整链格式可代理任意域名。
-3. **更多站点**（npm、jsdelivr、github.io 等）：先用 `EXTRA_HOSTS` 免改码放开；要进默认白名单改 `_worker.js` 的 `DEFAULT_HOSTS`。白名单是**路径首段精确匹配**，不支持 `*.github.io` 通配，这类请用整链格式。
+3. **更多站点**（npm、jsdelivr、github.io 等）：先用 `EXTRA_HOSTS` 免改码放开；要进默认白名单改 `_worker.js` 的 `DEFAULT_HOSTS`。白名单是**路径首段精确匹配**，不支持 `*.github.io` 通配，这类请用整链格式。`EXTRA_HOSTS` 同时驱动 HTML 链接重写——新域名放进白名单后，页面里的绝对引用会自动改写为 `/<域名>/...` 直连。
 4. **落地页**：在 `public/` 放 `index.html` 即可，静态资源分支会接管 `/`（用法提示变为落地页）。
 5. **缓存与限流**：需要时可加 Cache API 或 KV 计数（免费版均有额度），当前刻意保持零存储。
 
@@ -180,7 +194,7 @@ github-proxy/
 
 ## 测试
 
-`npm run check`。用例覆盖：路由优先级、静态资源转发、白名单与 `EXTRA_HOSTS`、API 命名空间、`Authorization`/`Range` 头、debug 模式、传输头剥离、CORS 预检、上游异常 502 兜底。
+`npm run check`。用例覆盖：路由优先级、静态资源转发、白名单与 `EXTRA_HOSTS`、API 命名空间、`Authorization`/`Range` 头、debug 模式、传输头剥离、HTML 链接重写与 CSP 剥离、POST 请求体透传、CORS 预检、上游异常 502 兜底。
 
 ## License
 
