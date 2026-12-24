@@ -17,7 +17,7 @@ npm.cmd run check      # 一键校验 = lint + test；Cloudflare Pages 的构建
 npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http://127.0.0.1:8888
 ```
 
-**改动后的必跑验证**：`npm.cmd run check`。若改动了路由、静态资源分支或 HTML 重写，再 `npm.cmd run dev` 手测四件套：`/` 返回用法提示、`/robots.txt` 返回静态资源、`/torvalds/linux?debug=1` 返回 JSON、`/torvalds/linux` 返回 HTML 且带 `X-Proxy-Rewrite: html`（资源引用已改写成 `/github.githubassets.com/...`）。
+**改动后的必跑验证**：`npm.cmd run check`。若改动了路由、静态资源分支或 HTML 重写，再 `npm.cmd run dev` 手测五件套：`/` 返回用法提示、`/robots.txt` 返回静态资源、`/torvalds/linux?debug=1` 返回 JSON、`/torvalds/linux` 返回 HTML 且带 `X-Proxy-Rewrite: html`（资源引用已改写成 `/github.githubassets.com/...`）、数据接口 `curl -H "GitHub-Verified-Fetch: true" -H "GitHub-Is-React: true" -H "X-Requested-With: XMLHttpRequest" -H "Accept: application/json" http://127.0.0.1:8888/Syncplay/syncplay/latest-commit/master` 返回 200 JSON（不带头应为 400，两者都对才算请求头透传正常）。
 
 > PowerShell 执行策略禁止 `npm.ps1` / `npx.ps1`（报"未数字签名"），必须带 `.cmd` 后缀；npm scripts 内部由 cmd.exe 执行，脚本里写 `npx` 与 `&&` 不受影响。
 
@@ -66,7 +66,8 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 - **HTML 重写是响应层处理，不改路由**：上游 `content-type` 含 `text/html` 且目标是 GitHub 域名（`isGitHubHost`）时，读全文经 `rewriteHtml` 改写后重建 Response——`route` 保持原值，额外带 `X-Proxy-Rewrite: html`；非 HTML、HEAD、无内容体（204/304）与第三方站点（整链代理）一律原样透传。改动时必须同步：重写规则、CSP 剥离、该头、debug 的 `rewrite` 字段与测试。
 - **重写规则与 `resolveTarget` 必须互为逆运算**：`rewriteUrls` 复用同一份 `DEFAULT_HOSTS ∪ EXTRA_HOSTS`（`github.com` → 根路径、`api.github.com` → `/api`、其余域名作路径首段），保证改写结果必被现有路由接住；新增白名单域名两处自动同时生效，**不要**在 `rewriteUrls` 里另搞一套域名表。
 - **重写输出根相对路径，不拼源**：`href="/a/b"` 而非 `href="https://<pages.dev>/a/b"`，换域名、自定义域名、本地调试均不受影响。
-- **表单提交透传请求体**：非 GET/HEAD 且带体时透传 `request.body`（`duplex: 'half'`）与原 `Content-Type`；`debug` 强制 GET 故不带体。Cookie 刻意不转发（不支持登录，见 README 安全说明）。
+- **请求头以透传浏览器请求头为基础**（勿回退成自建头）：GitHub 页面的数据端点（如 `/<owner>/<repo>/latest-commit/<branch>`）强校验 `GitHub-Verified-Fetch` / `GitHub-Is-React` / `X-Requested-With` / `X-Fetch-Nonce` / `Accept` 等浏览器专用头，自建头会把它们全丢掉 → 上游 400/HTML → 页面骨架屏刷不出、报 "Cannot retrieve latest commit"。剥离清单（`DROP_REQ_HEADERS`）只含：协议头（`host`/`connection`/`transfer-encoding` 等）、`content-length`、`accept-encoding`、`cookie`（刻意不转发，不支持登录）、`origin`（转发代理源会被 GitHub CSRF 校验拒绝）；无 UA/Accept 的客户端补默认值。
+- **表单提交透传请求体**：非 GET/HEAD 且带体时透传 `request.body`（`duplex: 'half'`）与原 `Content-Type`；`debug` 强制 GET 故不带体。
 
 ## 踩过的坑
 
@@ -79,6 +80,7 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 - **GitHub 的 CSP 是 HTML 重写的最大陷阱**（实测 github.com 响应头）：`default-src 'none'`，且 `script-src` / `style-src` / `font-src` 都**不含 `'self'`**——把资源 URL 改写到本 `*.pages.dev` 源后，浏览器会按 CSP 直接拦截脚本与样式，表现为「JS 不生效、样式丢失」。因此重写 HTML 时必须同时剥离 `content-security-policy(-report-only)` 响应头、删除内联 `<meta http-equiv="content-security-policy">`，并让已失效的 `etag` 一并丢弃。参考项目 likunqi/github-proxy 只做正则替换、不处理 CSP，勿照抄其缺失部分。
 - **协议前缀正则必须写 `(?:https?:)?//`**：只写 `(?:https:)?//` 时 `http://raw.githubusercontent.com/...` 会残留 `http:/`（少了斜杠），单测已覆盖；后视边界 `(?=[/?#)\s"'<]|$)` 防止误伤 `github.com.cnpmjs.org` 这类相似域名。
 - **workerd 实测接受流式请求体**：`duplex: 'half'` + `request.body` 在 `wrangler pages dev` 下正常（POST 上游返回 405 而非 502），该写法可用；`duplex` 只在真正带体时才放进 init。
+- **GitHub 页面的异步数据接口会校验浏览器专用头**（仓库页骨架屏/"Cannot retrieve latest commit" 的根因）：页面 JS 走 `verifiedFetch`，给 `/<owner>/<repo>/latest-commit/<branch>` 之类端点带 `GitHub-Verified-Fetch: true`、`GitHub-Is-React: true`、`X-Requested-With: XMLHttpRequest`、`X-Fetch-Nonce`、`Accept: application/json`。取证三部曲（改头前后都可复用）：① 直连 github.com 不带头 → **400**；② 直连带头 → **200 JSON**；③ 经代理带头但代理丢头 → **400/429**。结论：请求头必须以透传浏览器头为基础（见「路由规则」的请求头条目）。这些 JS 逻辑反编译线索：端点与头在 `code-view` / `core` / `react-core` / `app-runtime` 这几个 chunk 里（`Hv` 拼路径、`verifiedFetch` 注入头）。
 - 本地 `npm run dev` 首次运行需联网下载 wrangler（已缓存于 npx 缓存）。
 
 ## 代码风格与编码

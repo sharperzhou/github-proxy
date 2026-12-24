@@ -45,6 +45,7 @@ https://gh-proxy.pages.dev/?debug=1
 
 - 支持 `Range` 请求头透传，大文件可断点续传；
 - 支持表单提交：POST 请求体与 `Content-Type` 透传（不转发 Cookie，即不支持登录）；
+- 浏览器请求头（含 GitHub 页面数据端点专用头）原样透传，仓库页文件列表、最新提交等异步数据可正常加载；
 - 所有响应带 `Access-Control-Allow-Origin: *`，浏览器可直接跨域调用；
 - 上游超时 30 秒自动断开，异常返回 `502 Upstream error: ...`。
 
@@ -54,7 +55,8 @@ https://gh-proxy.pages.dev/?debug=1
 
 1. **链接/资源改写**：`https://github.com/a/b` → `/a/b`、`https://api.github.com/x` → `/api/x`、其余 GitHub 域名（`github.githubassets.com`、`avatars`、`raw` 等）→ `/<域名>/<路径>`，正好落回上表的路由规则（github.com 兜底 / API 命名空间 / 白名单直连），**重写与路由互为逆运算**；`http://`、协议相对 `//` 前缀、`srcset`/表单 `action`/内联样式一并覆盖。输出为根相对路径，不写死源域名。
 2. **剥离 CSP**：GitHub 下发 `default-src 'none'` 且 `script-src` 不含 `'self'`，改写到本源的脚本/样式会被浏览器按 CSP 直接拦掉（「JS 不生效」的根因）——重写时同步删除 `Content-Security-Policy` 响应头与内联 CSP `<meta>`，并丢弃失效的 `etag`。
-3. **可观测**：重写过的响应带 `X-Proxy-Rewrite: html`；`?debug=1` 的 JSON 含 `rewrite` 字段预判是否会重写。
+3. **请求头透传**：以浏览器请求头为基础转发（`GitHub-Verified-Fetch`、`GitHub-Is-React`、`X-Requested-With`、`X-Fetch-Nonce`、`Accept` 等），GitHub 的异步数据端点（文件列表提交信息、最新提交等）强校验这些头，丢弃会返回 400，页面就只剩骨架屏。只剔除协议头与 `Cookie`/`Origin`（因此**不支持登录**）。
+4. **可观测**：重写过的响应带 `X-Proxy-Rewrite: html`；`?debug=1` 的 JSON 含 `rewrite` 字段预判是否会重写。
 
 只对 GitHub 自有域名的 HTML 生效：非 HTML（API JSON、附件）、`HEAD`、第三方站点（整链代理）一律原样透传。图片等资源经白名单域名直连，`curl -I "https://gh-proxy.pages.dev/github.githubassets.com/assets/<文件>.js"` 应返回 200。
 
@@ -194,7 +196,7 @@ github-proxy/
 
 ## 测试
 
-`npm run check`。用例覆盖：路由优先级、静态资源转发、白名单与 `EXTRA_HOSTS`、API 命名空间、`Authorization`/`Range` 头、debug 模式、传输头剥离、HTML 链接重写与 CSP 剥离、POST 请求体透传、CORS 预检、上游异常 502 兜底。
+`npm run check`。用例覆盖：路由优先级、静态资源转发、白名单与 `EXTRA_HOSTS`、API 命名空间、`Authorization`/`Range` 头、请求头透传与剥离、debug 模式、传输头剥离、HTML 链接重写与 CSP 剥离、POST 请求体透传、CORS 预检、上游异常 502 兜底。
 
 ## License
 

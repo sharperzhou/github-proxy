@@ -223,16 +223,35 @@ export default {
       });
     }
 
-    const headers = new Headers({ 'User-Agent': 'cf-pages-github-proxy', 'Accept': '*/*' });
+    // 请求头策略：以浏览器请求头为基础透传，再叠加本代理的鉴权/断点续传逻辑。
+    // 起因：GitHub 页面的数据端点（如 /<owner>/<repo>/latest-commit/<branch>）强校验
+    // GitHub-Verified-Fetch / GitHub-Is-React / X-Requested-With / X-Fetch-Nonce / Accept 等
+    // 浏览器专用头——早期版本自建请求头把这些全丢了，上游返回 400/HTML，
+    // 页面 JS 拿不到 JSON，表现为骨架屏刷不出、"Cannot retrieve latest commit"。
+    const DROP_REQ_HEADERS = [
+      'host', // 由 fetch 指定
+      'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'trailers', // 逐跳头
+      'content-length', // 流式转发时由运行时重新计算
+      'accept-encoding', // 解压交给运行时，响应侧已剥离 content-encoding
+      'cookie', // 刻意不转发：不支持登录，且浏览器发来的是本域 cookie，对 GitHub 无意义
+      'origin', // 浏览器发来的是代理源，转发给 github.com 会被 CSRF 校验拒绝
+    ];
+    const headers = new Headers();
+    for (const [k, v] of request.headers) {
+      if (!DROP_REQ_HEADERS.includes(k.toLowerCase())) headers.set(k, v);
+    }
+    // 无 UA/Accept 的客户端（curl 默认不带 UA）补默认值，GitHub API 缺 UA 会 403
+    if (!headers.has('User-Agent')) headers.set('User-Agent', 'cf-pages-github-proxy');
+    if (!headers.has('Accept')) headers.set('Accept', '*/*');
     const token = env.GITHUB_TOKEN || '';
     if (token) headers.set('Authorization', `Bearer ${token}`);
-    // 透传 Range，支持大文件断点续传（Release 附件常见）
+    // 透传 Range，支持大文件断点续传（Release 附件常见；已随上面的透传带上，此处显式兜底）
     const range = request.headers.get('Range');
     if (range) headers.set('Range', range);
     // 表单提交等带体请求：透传请求体与 Content-Type（此前不透传体，POST 必然失败）
     // debug 强制改用 GET，不能再带请求体
     const hasBody = !debug && request.method !== 'GET' && request.method !== 'HEAD' && Boolean(request.body);
-    if (hasBody) {
+    if (hasBody && !headers.has('Content-Type')) {
       const ct = request.headers.get('Content-Type');
       if (ct) headers.set('Content-Type', ct);
     }

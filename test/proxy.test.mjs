@@ -366,3 +366,42 @@ test('POST 请求体与 Content-Type 透传（表单提交可用）', async () =
   assert.ok(calls[0].init.body); // 请求体已透传
   assert.equal(calls[0].init.headers.get('content-type'), 'application/x-www-form-urlencoded');
 });
+
+test('浏览器请求头透传，协议头与 Cookie/Origin 剥离', async () => {
+  mockFetch(() => new Response('{}', { headers: { 'content-type': 'application/json' } }));
+  await worker.fetch(
+    req('/Syncplay/syncplay/latest-commit/master', {
+      headers: {
+        // GitHub 页面数据端点强校验的浏览器专用头，丢了会上游 400/HTML（骨架屏刷不出的根因）
+        'GitHub-Verified-Fetch': 'true',
+        'GitHub-Is-React': 'true',
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Fetch-Nonce': 'abc123',
+        Accept: 'application/json',
+        Cookie: 'session=secret',
+        Origin: 'https://gh-proxy.pages.dev',
+        'Accept-Encoding': 'gzip, br',
+        Host: 'gh-proxy.pages.dev',
+      },
+    }),
+    makeEnv()
+  );
+  const h = calls[0].init.headers;
+  // 依赖的浏览器专用头必须原样到达上游
+  assert.equal(h.get('github-verified-fetch'), 'true');
+  assert.equal(h.get('github-is-react'), 'true');
+  assert.equal(h.get('x-requested-with'), 'XMLHttpRequest');
+  assert.equal(h.get('x-fetch-nonce'), 'abc123');
+  assert.equal(h.get('accept'), 'application/json'); // 不能被覆盖成 */*
+  // 协议头与刻意不转发的头必须剔除
+  assert.equal(h.get('cookie'), null);
+  assert.equal(h.get('origin'), null);
+  assert.equal(h.get('accept-encoding'), null);
+  assert.equal(h.get('host'), null);
+});
+
+test('无 UA 的客户端补默认 User-Agent', async () => {
+  mockFetch(() => new Response('{}'));
+  await worker.fetch(req('/api/rate_limit'), makeEnv());
+  assert.equal(calls[0].init.headers.get('user-agent'), 'cf-pages-github-proxy');
+});
