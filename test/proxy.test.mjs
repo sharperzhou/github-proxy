@@ -281,15 +281,26 @@ test('rewriteUrls：绝对与协议相对链接改写为代理根相对路径', 
   assert.doesNotMatch(out, /https:\/\/github\.com|https:\/\/api\.github\.com|\/\/github\.githubassets\.com/);
 });
 
-test('rewriteUrls：裸域名补根路径，相似域名与第三方域名不误伤', () => {
+test('rewriteUrls：裸域名与根斜杠补上域名路径，相似域名与第三方域名不误伤', () => {
   const out = rewriteUrls(
     '<a href="https://github.com">home</a>' +
+      '<a href="https://github.com/">logo</a>' +
+      '<a href="https://github.com/?tab=repositories">tabs</a>' +
       '<a href="https://github.com.cnpmjs.org/x">mirror</a>' +
       '<a href="https://example.com/x">other</a>'
   );
-  assert.match(out, /href="\/"/); // 裸域名不能变成 href=""（会指回当前页）
+  // 无路径时不能落 `/`（那是用法提示页，点 GitHub 主页会看到用法提示），要落白名单直连格式
+  assert.match(out, /href="\/github\.com"/);
+  assert.match(out, /href="\/github\.com\/"/);
+  assert.match(out, /href="\/github\.com\/\?tab=repositories"/);
   assert.match(out, /href="https:\/\/github\.com\.cnpmjs\.org\/x"/); // 相似域名不动
   assert.match(out, /href="https:\/\/example\.com\/x"/); // 不在名单内的域名不动
+  // 改写结果必须能被路由接住（互为逆运算）：裸域名 → whitelist → https://github.com
+  for (const p of ['/github.com', '/github.com/', '/github.com/?tab=repositories']) {
+    const r = resolveTarget(new URL('https://x.pages.dev' + p));
+    assert.equal(r.route, 'whitelist');
+    assert.match(r.target, /^https:\/\/github\.com(\/|\?|$)/);
+  }
 });
 
 test('rewriteHtml：删除内联 CSP meta 标签且属性顺序无关', () => {

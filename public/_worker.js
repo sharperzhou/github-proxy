@@ -114,6 +114,7 @@ export function resolveTarget(url, extraHosts = []) {
  *
  * 改写规则与 resolveTarget 互为逆运算，保证改写后的 URL 一定被现有路由接住：
  *   https://github.com/a/b              → /a/b                        （github-fallback）
+ *   https://github.com                  → /github.com                 （whitelist 直连，不能落 `/`——那是用法提示页）
  *   https://api.github.com/x            → /api/x                      （api）
  *   https://github.githubassets.com/x   → /github.githubassets.com/x  （whitelist 直连）
  *   //gist.github.com/x                 → /gist.github.com/x          （whitelist 直连）
@@ -135,10 +136,17 @@ export function rewriteUrls(text, hosts = DEFAULT_HOSTS) {
     // 后视边界防止误伤 github.com.cnpmjs.org 这类相似域名（'.' 不在边界字符集内）
     const re = new RegExp(`(?:https?:)?//${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[/?#)\\s"'<]|$)`, 'gi');
     out = out.replace(re, (match, offset, str) => {
-      const next = str[offset + match.length];
+      // 去掉紧跟域名的部分（可能带一个根斜杠），看剩下的是不是真正的路径
+      const rest = str.slice(offset + match.length);
+      const after = rest.startsWith('/') ? rest.slice(1) : rest;
+      // 后视边界已保证 rest 只会以 / ? # ) 空白 ' " < 或结尾开头，
+      // 故只要 after 非空且不是这些分隔符，就说明带了真实路径
+      const hasPath = after !== '' && !/^[?#)\s"'<]/.test(after);
       // 带路径时只替换域名前缀（路径自带的斜杠保留）；
-      // 裸域名补一个根斜杠，避免 href="" 指回当前页
-      return next === '/' ? prefix : prefix || '/';
+      // 无路径（裸域名 / 根斜杠 / 根斜杠+查询串）必须给出能落到该域名的路径：
+      // github.com 的前缀是根路径，但 `/` 在本代理是用法提示页而非 GitHub 主页，
+      // 直接落 `/` 会让「点击 GitHub 主页」显示用法提示——故退化成白名单直连格式 /github.com
+      return hasPath ? prefix : prefix || '/' + host;
     });
   }
   return out;

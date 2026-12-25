@@ -64,7 +64,8 @@ npm.cmd run dev        # 本地预览：npx wrangler pages dev public → http:/
 - `?debug=1` 会连同查询串发给上游（既定行为，勿"顺手优化"掉）。
 - `Range` 头透传（断点续传）与 4 个传输头剥离（`content-encoding` / `content-length` / `transfer-encoding` / `connection`）勿删。
 - **HTML 重写是响应层处理，不改路由**：上游 `content-type` 含 `text/html` 且目标是 GitHub 域名（`isGitHubHost`）时，读全文经 `rewriteHtml` 改写后重建 Response——`route` 保持原值，额外带 `X-Proxy-Rewrite: html`；非 HTML、HEAD、无内容体（204/304）与第三方站点（整链代理）一律原样透传。改动时必须同步：重写规则、CSP 剥离、该头、debug 的 `rewrite` 字段与测试。
-- **重写规则与 `resolveTarget` 必须互为逆运算**：`rewriteUrls` 复用同一份 `DEFAULT_HOSTS ∪ EXTRA_HOSTS`（`github.com` → 根路径、`api.github.com` → `/api`、其余域名作路径首段），保证改写结果必被现有路由接住；新增白名单域名两处自动同时生效，**不要**在 `rewriteUrls` 里另搞一套域名表。
+- **重写规则与 `resolveTarget` 必须互为逆运算**：`rewriteUrls` 复用同一份 `DEFAULT_HOSTS ∪ EXTRA_HOSTS`（带路径的 `github.com` → 根路径、`api.github.com` → `/api`、其余域名作路径首段），保证改写结果必被现有路由接住；新增白名单域名两处自动同时生效，**不要**在 `rewriteUrls` 里另搞一套域名表。
+- **无路径的裸域名不能落 `/`**：`https://github.com`、`https://github.com/`、`https://github.com/?tab=x` 若改写成 `/…`，会被 `resolveTarget` 的 `root` 分支接住返回**用法提示**（点 GitHub 主页只看到一行提示文本，即「域名被删光」的表象）；`rewriteUrls` 对这类链接一律退化成白名单直连格式 `/github.com…`。判据是「去掉一个可选的根斜杠后还剩不是分隔符的字符才算有路径」，不要退回 `next === '/' ? prefix : prefix || '/'` 的老写法。
 - **重写输出根相对路径，不拼源**：`href="/a/b"` 而非 `href="https://<pages.dev>/a/b"`，换域名、自定义域名、本地调试均不受影响。
 - **请求头以透传浏览器请求头为基础**（勿回退成自建头）：GitHub 页面的数据端点（如 `/<owner>/<repo>/latest-commit/<branch>`）强校验 `GitHub-Verified-Fetch` / `GitHub-Is-React` / `X-Requested-With` / `X-Fetch-Nonce` / `Accept` 等浏览器专用头，自建头会把它们全丢掉 → 上游 400/HTML → 页面骨架屏刷不出、报 "Cannot retrieve latest commit"。剥离清单（`DROP_REQ_HEADERS`）只含：协议头（`host`/`connection`/`transfer-encoding` 等）、`content-length`、`accept-encoding`、`cookie`（刻意不转发，不支持登录）、`origin`（转发代理源会被 GitHub CSRF 校验拒绝）；无 UA/Accept 的客户端补默认值。
 - **表单提交透传请求体**：非 GET/HEAD 且带体时透传 `request.body`（`duplex: 'half'`）与原 `Content-Type`；`debug` 强制 GET 故不带体。

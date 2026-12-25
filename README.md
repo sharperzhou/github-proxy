@@ -53,7 +53,7 @@ https://gh-proxy.pages.dev/?debug=1
 
 直接把 GitHub 页面 URL 丢给代理时，页面里的**绝对链接**（`https://github.com/...`、`https://github.githubassets.com/...`）会被浏览器解析回原域名——在被 DNS 污染的网络里点不动、JS/CSS 也加载不出来。本代理对 GitHub 的 HTML 响应做了一层重写：
 
-1. **链接/资源改写**：`https://github.com/a/b` → `/a/b`、`https://api.github.com/x` → `/api/x`、其余 GitHub 域名（`github.githubassets.com`、`avatars`、`raw` 等）→ `/<域名>/<路径>`，正好落回上表的路由规则（github.com 兜底 / API 命名空间 / 白名单直连），**重写与路由互为逆运算**；`http://`、协议相对 `//` 前缀、`srcset`/表单 `action`/内联样式一并覆盖。输出为根相对路径，不写死源域名。
+1. **链接/资源改写**：`https://github.com/a/b` → `/a/b`、`https://api.github.com/x` → `/api/x`、其余 GitHub 域名（`github.githubassets.com`、`avatars`、`raw` 等）→ `/<域名>/<路径>`，正好落回上表的路由规则（github.com 兜底 / API 命名空间 / 白名单直连），**重写与路由互为逆运算**；`http://`、协议相对 `//` 前缀、`srcset`/表单 `action`/内联样式一并覆盖。输出为根相对路径，不写死源域名。无路径的裸域名（`https://github.com`、`https://github.com/`、`https://github.com/?tab=x`，如页头 logo 指向的 GitHub 主页）改写为 `/github.com…` 走白名单直连——根路径 `/` 在本代理是用法提示页，落 `/` 会点不出主页。
 2. **剥离 CSP**：GitHub 下发 `default-src 'none'` 且 `script-src` 不含 `'self'`，改写到本源的脚本/样式会被浏览器按 CSP 直接拦掉（「JS 不生效」的根因）——重写时同步删除 `Content-Security-Policy` 响应头与内联 CSP `<meta>`，并丢弃失效的 `etag`。
 3. **请求头透传**：以浏览器请求头为基础转发（`GitHub-Verified-Fetch`、`GitHub-Is-React`、`X-Requested-With`、`X-Fetch-Nonce`、`Accept` 等），GitHub 的异步数据端点（文件列表提交信息、最新提交等）强校验这些头，丢弃会返回 400，页面就只剩骨架屏。只剔除协议头与 `Cookie`/`Origin`（因此**不支持登录**）。
 4. **可观测**：重写过的响应带 `X-Proxy-Rewrite: html`；`?debug=1` 的 JSON 含 `rewrite` 字段预判是否会重写。
