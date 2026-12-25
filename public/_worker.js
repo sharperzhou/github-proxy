@@ -17,6 +17,8 @@
 // HTML 浏览支持（解决「页面内部跳转不了 / JS 不生效」）：
 //   上游返回 text/html 且目标为 GitHub 域名时，读全文把 GitHub 系绝对/协议相对链接
 //   改写为本代理的根相对路径（规则与 resolveTarget 互为逆运算，改写后必能被路由接住），
+//   并把标签属性里的根相对 URL 补上该主机的命名空间前缀——GitHub 页头 logo 的 href="/"（根路径
+//   被用法提示占用，特化成 /github.com/）、gist 等非 github.com 域名的 href="/user/id"（补 /<域名>），
 //   同时剥离 Content-Security-Policy 响应头与内联 CSP meta——GitHub 的 CSP 是
 //   default-src 'none' 且 script-src 不含 'self'，不剥离则改写到本源的脚本/样式会被浏览器直接拦截。
 //
@@ -153,19 +155,97 @@ export function rewriteUrls(text, hosts = DEFAULT_HOSTS) {
 }
 
 /**
- * HTML 页面重写：改写 GitHub 系链接/资源地址，并删除内联 CSP meta 标签。
+ * HTML 页面重写：改写 GitHub 系链接/资源地址、补根相对链接的域名前缀，并删除内联 CSP meta 标签。
  *
  * 必须删 CSP：GitHub 下发 default-src 'none'，且 script-src / style-src / font-src
  * 均不含 'self'——资源被改写到本代理源后会被浏览器按 CSP 直接拦截，表现为「JS 不生效、样式丢失」。
  *
  * @param {string} html 上游 HTML 文本
  * @param {string[]} hosts 参与改写的域名列表
+ * @param {string} hostname 上游实际主机名（决定根相对链接补哪个域名的前缀）
  * @returns {string}
  */
-export function rewriteHtml(html, hosts = DEFAULT_HOSTS) {
-  const out = rewriteUrls(html, hosts);
+export function rewriteHtml(html, hosts = DEFAULT_HOSTS, hostname = 'github.com') {
+  // 顺序必须「先根相对、后绝对」：绝对改写的产物本身就是根相对（如 /gist.github.com/x），
+  // 若先改绝对再改根相对，会被二次加前缀变成 /gist.github.com/gist.github.com/x
+  const out = rewriteUrls(rewriteRelativeUrls(html, hosts, hostname), hosts);
   // 属性顺序不固定（content 可能在 http-equiv 前），故用宽松匹配；i 标签忽略大小写
   return out.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, '');
+}
+
+// script / style / 注释段的分隔正则（只有一个捕获组，供 String.split 使用：
+// 偶数下标是标签段、奇数下标是这些原始段）。这些段里的 href="..." 可能是 JS 字面量，不能按标签属性改写。
+const RAW_SEG_RE = /(<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<!--[\s\S]*?-->)/gi;
+// 只在标签内部改属性，避免改到 <code>/<pre> 里的示例文本
+const TAG_RE = /<[^>]*>/g;
+const ATTR_RE = /\b([a-zA-Z]+)(\s*=\s*)(["'])([^"']*)\3/g;
+// 可携带根相对 URL 的标签属性（值形如 /path）；srcset 系是「URL + 描述符」的逗号列表，单独处理
+const REL_ATTRS = new Set([
+  'href', 'src', 'action', 'formaction', 'poster', 'data', 'background', 'cite', 'manifest', 'profile', 'usemap',
+]);
+const SRCSET_ATTRS = new Set(['srcset', 'imagesrcset']);
+
+/**
+ * 把标签属性里的**根相对** URL（`/path`）补上该上游域名的命名空间前缀（纯函数）。
+ *
+ * 两类真实故障：
+ *   1. GitHub 新版页头/页脚 logo 是根相对 `<a href="/" aria-label="Homepage">`，不是
+ *      `https://github.com/`——绝对地址改写覆盖不到，浏览器按代理源解析成代理根路径，
+ *      撞 root 用法提示（「点左上角图标跳回代理首页」）；
+ *   2. gist.github.com 这类非 github.com 白名单域名的页面里，`href="/user/id"` 同样按
+ *      代理源解析 → 落 github-fallback 打成 github.com/user/id（打错主机）。
+ *
+ * 规则（与 resolveTarget 对偶）：
+ *   github.com       href="/"     → /github.com/          （根路径被用法提示占用，退到白名单直连）
+ *   github.com       href="/a/b"  → /a/b                  （命名空间就是根路径，原样即可）
+ *   gist.github.com  href="/user/id" → /gist.github.com/user/id
+ *   非名单主机名     原样保留（改写了路由也接不住，反而更糟）
+ *
+ * 边界：只匹配带引号的标签属性、且值以单个 `/` 开头（`//` 是协议相对，归 rewriteUrls）；
+ * script/style/注释整段跳过（JS 里的 `el.href = "/x"` 是字面量，语义不明）；文本节点不碰。
+ *
+ * @param {string} text 原始 HTML
+ * @param {string[]} hosts 参与改写的域名列表
+ * @param {string} hostname 上游主机名
+ * @returns {string}
+ */
+function rewriteRelativeUrls(text, hosts, hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (!hosts.some((x) => String(x).toLowerCase() === h)) return text; // 不在名单：路由接不住，保持原样
+  const ns = Object.prototype.hasOwnProperty.call(HOST_PREFIX, h) ? HOST_PREFIX[h] : '/' + h;
+  const root = ns || '/' + h; // github.com 的命名空间是空串，根路径必须落白名单直连格式
+
+  // 改写单个根相对 URL；返回 null 表示不动
+  const prefixOne = (v) => {
+    if (typeof v !== 'string' || !v.startsWith('/') || v.startsWith('//')) return null;
+    // 根路径（可带查询串/片段）必须带域名，否则落用法提示页
+    if (v === '/' || v.startsWith('/?') || v.startsWith('/#')) return root + v;
+    return ns ? ns + v : null; // github.com 命名空间为空，/a/b 原样
+  };
+
+  return text
+    .split(RAW_SEG_RE)
+    .map((seg, i) => {
+      if (i % 2 === 1) return seg; // script/style/注释段：原样保留
+      return seg.replace(TAG_RE, (tag) =>
+        tag.replace(ATTR_RE, (m, attr, eq, q, val) => {
+          const name = attr.toLowerCase();
+          let next = null;
+          if (SRCSET_ATTRS.has(name)) {
+            // 逐个 URL 处理并保留原分隔与描述符（1x/2x）
+            next = val.replace(/(^|,\s*)(\S+)/g, (mm, sep, url) => {
+              const p = prefixOne(url);
+              return p ? sep + p : mm;
+            });
+            if (next === val) next = null;
+          } else if (REL_ATTRS.has(name)) {
+            next = prefixOne(val);
+          }
+          return next ? `${attr}${eq}${q}${next}${q}` : m;
+        })
+      );
+    })
+    .join('');
 }
 
 /**
@@ -305,7 +385,14 @@ export default {
       }
 
       const rewriteHosts = [...DEFAULT_HOSTS, ...extraHosts]; // 与路由白名单同源，改写结果必能被路由接住
-      const body = rewrite ? rewriteHtml(await res.text(), rewriteHosts) : res.body;
+      // 上游可能重定向到别的主机，用最终 URL 的主机名决定根相对链接补哪个域名的前缀
+      let upstreamHost = '';
+      try {
+        upstreamHost = new URL(res.url || target).hostname;
+      } catch {
+        upstreamHost = new URL(target).hostname;
+      }
+      const body = rewrite ? rewriteHtml(await res.text(), rewriteHosts, upstreamHost) : res.body;
 
       const out = new Headers();
       for (const [k, v] of res.headers) {

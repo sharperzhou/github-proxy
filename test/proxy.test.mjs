@@ -312,6 +312,62 @@ test('rewriteHtml：删除内联 CSP meta 标签且属性顺序无关', () => {
   assert.match(rewriteHtml('<meta charset="utf-8">'), /charset="utf-8"/);
 });
 
+test('rewriteHtml：根相对 href="/" 补域名前缀（GitHub 页头 logo 就是这种）', () => {
+  const html =
+    '<a href="/" aria-label="Homepage">logo</a>' +
+    '<a href="/?tab=repositories">tabs</a>' +
+    '<a href="/#anchor">anchor</a>' +
+    "<form action='/'>form</form>" +
+    '<a href="/torvalds/linux">repo</a>' + // 非根相对：本就能被 github-fallback 接住，不动
+    '<script>var u = "/"; el.href = "/";</script>'; // script 内的字面量：不能当标签属性改写
+  const out = rewriteHtml(html);
+  assert.match(out, /href="\/github\.com\/"/); // 根路径不能落 `/`（那是用法提示页）
+  assert.match(out, /href="\/github\.com\/\?tab=repositories"/);
+  assert.match(out, /href="\/github\.com\/#anchor"/);
+  assert.match(out, /action='\/github\.com\/'/);
+  assert.match(out, /href="\/torvalds\/linux"/); // 非根相对保持原样
+  assert.match(out, /var u = "\/";/); // script 段原样保留
+  assert.match(out, /el\.href = "\/";/);
+});
+
+test('rewriteHtml：根相对前缀跟上游主机名走，非名单主机保持原样', () => {
+  const hosts = ['github.com', 'gist.github.com'];
+  const page = '<a href="/">home</a>';
+  assert.match(rewriteHtml(page, hosts, 'github.com'), /href="\/github\.com\/"/);
+  assert.match(rewriteHtml(page, hosts, 'GITHUB.COM'), /href="\/github\.com\/"/); // 主机名大小写不敏感
+  assert.match(rewriteHtml(page, hosts, 'gist.github.com'), /href="\/gist\.github\.com\/"/);
+  // 不在改写名单的主机（如用户 Pages）：改写了路由也接不住，保持原样
+  assert.match(rewriteHtml(page, hosts, 'user.github.io'), /href="\/"/);
+});
+
+test('rewriteHtml：gist 等非 github.com 域名的非根根相对链接补域名前缀，且不二次加前缀', () => {
+  const hosts = ['github.com', 'gist.github.com'];
+  const html =
+    '<a href="/user/id">gist</a>' + // 根相对 → 补 /gist.github.com
+    '<a href="https://gist.github.com/user/id">abs</a>' + // 绝对 → 同样落到 /gist.github.com（顺序保证不重复前缀）
+    '<a href="//gist.github.com/z">proto</a>' + // 协议相对归 rewriteUrls
+    '<img src="/assets/a.png" srcset="/u/1 1x, /u/2 2x">' + // 资源属性与 srcset 逐个 URL
+    '<a href="/torvalds/linux">repo</a>'; // gist 页面上这同样是根相对 → 也补 /gist.github.com（打对主机）
+  const out = rewriteHtml(html, hosts, 'gist.github.com');
+  assert.match(out, /href="\/gist\.github\.com\/user\/id"/);
+  assert.doesNotMatch(out, /gist\.github\.com\/gist\.github\.com/); // 绝对改写的产物不再被二次加前缀
+  assert.match(out, /href="\/gist\.github\.com\/z"/);
+  assert.match(out, /src="\/gist\.github\.com\/assets\/a\.png"/);
+  assert.match(out, /srcset="\/gist\.github\.com\/u\/1 1x, \/gist\.github\.com\/u\/2 2x"/); // 描述符与分隔保留
+  assert.match(out, /href="\/gist\.github\.com\/torvalds\/linux"/);
+
+  // github.com 页面：除根路径外一律原样（它的命名空间就是根路径）
+  const gh = rewriteHtml('<a href="/a/b">x</a><a href="/">home</a>', hosts, 'github.com');
+  assert.match(gh, /href="\/a\/b"/);
+  assert.match(gh, /href="\/github\.com\/"/);
+  // 协议相对外部域名不被当成根相对（// 开头交给 rewriteUrls，不在名单则原样）
+  assert.match(rewriteHtml('<a href="//evil.example/x">e</a>', hosts, 'github.com'), /href="\/\/evil\.example\/x"/);
+  // 文本节点（代码示例）与 script 段不碰
+  const code = rewriteHtml('<code>href="/sample"</code><script>var u = "/sample";</script>', hosts, 'gist.github.com');
+  assert.match(code, /<code>href="\/sample"<\/code>/);
+  assert.match(code, /var u = "\/sample";/);
+});
+
 test('HTML 响应重写绝对链接并剥离 CSP/etag，带 X-Proxy-Rewrite 标示', async () => {
   mockFetch(
     () =>
@@ -333,6 +389,20 @@ test('HTML 响应重写绝对链接并剥离 CSP/etag，带 X-Proxy-Rewrite 标�
   assert.equal(res.headers.get('etag'), null);
   assert.equal(res.headers.get('x-github'), 'yes');
   assert.equal(res.headers.get('x-proxy-route'), 'github-fallback');
+  assert.equal(res.headers.get('x-proxy-rewrite'), 'html');
+});
+
+test('HTML 响应把根相对 href="/" 改写成 /github.com/（页头 logo 场景）', async () => {
+  mockFetch(
+    () =>
+      new Response('<html><a href="/" aria-label="Homepage">logo</a><a href="/torvalds/linux">repo</a></html>', {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      })
+  );
+  const res = await worker.fetch(req('/torvalds/linux'), makeEnv());
+  const body = await res.text();
+  assert.match(body, /href="\/github\.com\/"/); // 根路径不能落代理根，否则点 logo 跳回用法提示页
+  assert.match(body, /href="\/torvalds\/linux"/); // 普通根相对链接不动
   assert.equal(res.headers.get('x-proxy-rewrite'), 'html');
 });
 
